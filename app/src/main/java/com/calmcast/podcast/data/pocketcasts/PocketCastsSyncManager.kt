@@ -181,15 +181,17 @@ class PocketCastsSyncManager(
         if (localEpisodes.isEmpty()) return 0 to 0
 
         val remoteEpisodes = api.podcastEpisodes(podcastUuid)
-        val byUrl = remoteEpisodes.filter { it.url.isNotBlank() }.associateBy { normalizeUrl(it.url) }
-        val byUrlNoQuery = remoteEpisodes.filter { it.url.isNotBlank() }.associateBy { normalizeUrl(it.url, keepQuery = false) }
-        val byTitle = remoteEpisodes.filter { it.title.isNotBlank() }.associateBy { normalizeTitle(it.title) }
+        val withUrl = remoteEpisodes.filter { it.url.isNotBlank() }
+        val byUrl = withUrl.groupBy { normalizeUrl(it.url) }
+        val byUrlNoQuery = withUrl.groupBy { normalizeUrl(it.url, keepQuery = false) }
+        val byTitle = remoteEpisodes.filter { it.title.isNotBlank() }.groupBy { normalizeTitle(it.title) }
 
         val matches = mutableMapOf<String, String>() // local episode id -> remote episode uuid
         for (episode in localEpisodes) {
-            val remote = byUrl[normalizeUrl(episode.audioUrl)]
-                ?: byUrlNoQuery[normalizeUrl(episode.audioUrl, keepQuery = false)]
-                ?: byTitle[normalizeTitle(episode.title)]
+            val title = normalizeTitle(episode.title)
+            val remote = pickUnique(byUrl[normalizeUrl(episode.audioUrl)], title)
+                ?: pickUnique(byUrlNoQuery[normalizeUrl(episode.audioUrl, keepQuery = false)], title)
+                ?: byTitle[title]?.singleOrNull()
                 ?: continue
             matches[episode.id] = remote.uuid
         }
@@ -233,19 +235,27 @@ class PocketCastsSyncManager(
                     durationSeconds = durationMs / 1000,
                     status = if (completed) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_IN_PROGRESS
                 )
-                newAcks[episodeId] = local!!.lastPlayed
+                newAcks[episodeId] = local.lastPlayed
                 pushed++
                 continue
             }
 
-            val targetMs = when (remoteStatus) {
+            val targetMs = when {
                 // CalmCast treats >99% as finished and restarts from the top, so store the full duration.
-                PocketCastsApi.STATUS_COMPLETE -> durationMs.takeIf { it > 0 }
-                PocketCastsApi.STATUS_IN_PROGRESS -> remoteMs.takeIf { it > 0 }
+                remoteStatus == PocketCastsApi.STATUS_COMPLETE -> durationMs.takeIf { it > 0 }
+                remoteStatus == PocketCastsApi.STATUS_IN_PROGRESS -> remoteMs.takeIf { it > 0 }
+                // Explicitly marked unplayed in Pocket Casts: reset here too. No entry at all
+                // means Pocket Casts has nothing for it, which leaves the local position alone.
+                remote != null && remoteStatus == PocketCastsApi.STATUS_UNPLAYED &&
+                    local != null && local.position > 0 -> 0L
                 else -> null
             } ?: continue
 
             if (local == null || abs(local.position - targetMs) > POSITION_TOLERANCE_MS) {
+                // Playback may have saved a newer position while this sync was running;
+                // if so, keep it so the next sync sends it.
+                val latest = playbackPositionDao.getPlaybackPosition(episodeId)
+                if (latest?.lastPlayed != local?.lastPlayed) continue
                 // Stamp just before this sync so the pulled value is not sent back next time.
                 playbackPositionDao.insert(PlaybackPosition(episodeId, targetMs, syncStartedAt - 1))
                 newAcks[episodeId] = syncStartedAt - 1
@@ -271,7 +281,7 @@ class PocketCastsSyncManager(
 
     private suspend fun refreshTokens(): String {
         val generation = sessionGeneration
-        val refresh = account.refreshToken
+        val refresh = account.refreshToken?.takeIf { account.isSignedIn }
             ?: throw PocketCastsApi.AuthException("Pocket Casts sign-in expired. Sign in again.")
         val tokens = try {
             api.refresh(refresh)
@@ -305,6 +315,16 @@ class PocketCastsSyncManager(
             val path = rest.substringBefore('?').trimEnd('/')
             val query = rest.substringAfter('?', missingDelimiterValue = "")
             return host + path + if (query.isNotEmpty()) "?$query" else ""
+        }
+
+        /** One candidate wins outright; several are narrowed by title; still ambiguous means no match. */
+        internal fun pickUnique(
+            candidates: List<PocketCastsApi.RemoteEpisode>?,
+            normalizedTitle: String
+        ): PocketCastsApi.RemoteEpisode? {
+            if (candidates.isNullOrEmpty()) return null
+            candidates.singleOrNull()?.let { return it }
+            return candidates.filter { normalizeTitle(it.title) == normalizedTitle }.singleOrNull()
         }
 
         internal fun normalizeTitle(title: String): String =

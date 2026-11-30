@@ -44,4 +44,14 @@ class PocketCastsMatchingTest {
             PocketCastsSyncManager.normalizeUrl("HTTPS://WWW.CDN.Example.com/Feed/?Token=AbC#top")
         )
     }
+
+    @Test
+    fun ambiguousCandidatesNeedATitleToDecide() {
+        val a = PocketCastsApi.RemoteEpisode("a", "https://x.com/dl?id=1&t=r", "Episode One")
+        val b = PocketCastsApi.RemoteEpisode("b", "https://x.com/dl?id=2&t=r", "Episode Two")
+        assertEquals(a, PocketCastsSyncManager.pickUnique(listOf(a), "anything"))
+        assertEquals(b, PocketCastsSyncManager.pickUnique(listOf(a, b), "episode two"))
+        assertEquals(null, PocketCastsSyncManager.pickUnique(listOf(a, b), "trailer"))
+        assertEquals(null, PocketCastsSyncManager.pickUnique(null, "episode one"))
+    }
 }

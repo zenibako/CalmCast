@@ -39,6 +39,8 @@ import com.calmcast.podcast.data.download.Download
 import com.calmcast.podcast.data.download.DownloadDao
 import com.calmcast.podcast.data.download.DownloadManager
 import com.calmcast.podcast.data.download.StorageManager
+import com.calmcast.podcast.data.pocketcasts.PocketCastsAccount
+import com.calmcast.podcast.data.pocketcasts.PocketCastsSyncManager
 import com.calmcast.podcast.utils.DateTimeFormatter
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -72,6 +74,7 @@ class PodcastViewModel(
     companion object {
         private const val TAG = "PodcastViewModel"
         private const val SEARCH_DEBOUNCE_MS = 500L
+        private const val POCKET_CASTS_AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000L
     }
 
     private val subscriptionManager = SubscriptionManager(application, podcastDao)
@@ -81,6 +84,22 @@ class PodcastViewModel(
         podcastDao,
         playbackPositionDao
     )
+
+    private val pocketCasts = PocketCastsSyncManager(
+        PocketCastsAccount(application),
+        repository,
+        subscriptionManager,
+        playbackPositionDao
+    )
+
+    private val _pocketCastsEmail = mutableStateOf(pocketCasts.email.takeIf { pocketCasts.isSignedIn })
+    val pocketCastsEmail: State<String?> = _pocketCastsEmail
+    private val _isPocketCastsBusy = mutableStateOf(false)
+    val isPocketCastsBusy: State<Boolean> = _isPocketCastsBusy
+    private val _pocketCastsStatus = mutableStateOf<String?>(null)
+    val pocketCastsStatus: State<String?> = _pocketCastsStatus
+    private val _pocketCastsLastSyncAt = mutableLongStateOf(pocketCasts.lastSyncAt)
+    val pocketCastsLastSyncAt: State<Long> = _pocketCastsLastSyncAt
 
     private val nowPlayingStorage: NowPlayingStorage by lazy {
         (application as CalmCastApplication).nowPlayingStorage
@@ -398,12 +417,16 @@ class PodcastViewModel(
             } else {
                 stopPositionUpdates()
                 persistSnapshot()
+                pushCurrentPositionToPocketCasts(completed = false)
             }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             _isPlayerReady.value = playbackState == Player.STATE_READY
             _isBuffering.value = playbackState == Player.STATE_BUFFERING
+            if (playbackState == Player.STATE_ENDED) {
+                pushCurrentPositionToPocketCasts(completed = true)
+            }
             if (playbackState == Player.STATE_ENDED && settingsManager.isAutoPlayNextEpisodeEnabledSync()) {
                 var handled = false
                 when (lastAutoplayContext) {
@@ -654,6 +677,12 @@ class PodcastViewModel(
                 _isFetchingLatestEpisodes.value = true
                 val refreshedPodcasts = refreshSubscribedPodcastEpisodes()
                 _subscriptions.value = refreshedPodcasts.sortedBy { it.title }
+
+                if (pocketCasts.isSignedIn &&
+                    System.currentTimeMillis() - pocketCasts.lastSyncAt > POCKET_CASTS_AUTO_SYNC_INTERVAL_MS
+                ) {
+                    syncPocketCasts()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading initial data", e)
                 _errorMessage.value = e.message
@@ -1179,6 +1208,71 @@ class PodcastViewModel(
         settingsManager.setWiFiOnlyDownloadsEnabled(enabled)
     }
 
+
+    fun signInToPocketCasts(email: String, password: String) {
+        if (_isPocketCastsBusy.value) return
+        _isPocketCastsBusy.value = true
+        _pocketCastsStatus.value = "Signing in…"
+        viewModelScope.launch {
+            val result = pocketCasts.signIn(email, password)
+            _isPocketCastsBusy.value = false
+            result.onSuccess {
+                _pocketCastsEmail.value = pocketCasts.email
+                syncPocketCasts()
+            }.onFailure { e ->
+                Log.w(TAG, "Pocket Casts sign-in failed", e)
+                _pocketCastsStatus.value = e.message ?: "Could not sign in"
+            }
+        }
+    }
+
+    fun signOutOfPocketCasts() {
+        pocketCasts.signOut()
+        _pocketCastsEmail.value = null
+        _pocketCastsLastSyncAt.longValue = 0L
+        _pocketCastsStatus.value = null
+    }
+
+    fun syncPocketCasts() {
+        if (_isPocketCastsBusy.value || !pocketCasts.isSignedIn) return
+        _isPocketCastsBusy.value = true
+        _pocketCastsStatus.value = "Syncing…"
+        viewModelScope.launch {
+            // Save where we are first so the sync sees the latest local position.
+            val current = _currentEpisode.value
+            if (current != null && _currentPosition.longValue > 0) {
+                repository.savePlaybackPosition(current.id, _currentPosition.longValue)
+            }
+            val result = pocketCasts.sync()
+            _isPocketCastsBusy.value = false
+            result.onSuccess { summary ->
+                _pocketCastsStatus.value = summary.describe()
+                _pocketCastsLastSyncAt.longValue = pocketCasts.lastSyncAt
+                _subscriptions.value = subscriptionManager.getSubscriptions().sortedBy { it.title }
+                val episodeIds = _currentPodcastDetails.value?.episodes?.map { it.id }.orEmpty()
+                if (episodeIds.isNotEmpty()) {
+                    val positions = playbackPositionDao.getPlaybackPositions(episodeIds)
+                    _playbackPositions.value = _playbackPositions.value + positions.associateBy { it.episodeId }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Pocket Casts sync failed", e)
+                _pocketCastsStatus.value = e.message ?: "Sync failed"
+                if (!pocketCasts.isSignedIn) _pocketCastsEmail.value = null
+            }
+        }
+    }
+
+    private fun pushCurrentPositionToPocketCasts(completed: Boolean) {
+        if (!pocketCasts.isSignedIn) return
+        val episode = _currentEpisode.value ?: return
+        val position = mediaController?.currentPosition ?: _currentPosition.longValue
+        val duration = (mediaController?.duration ?: 0L).takeIf { it > 0 } ?: _duration.longValue
+        if (!completed && position <= 0) return
+        viewModelScope.launch {
+            if (!completed) repository.savePlaybackPosition(episode.id, position)
+            pocketCasts.pushPosition(episode.id, position, duration, completed)
+        }
+    }
 
     private fun registerPlaybackServiceErrorCallback() {
         PlaybackService.setErrorCallback { error ->

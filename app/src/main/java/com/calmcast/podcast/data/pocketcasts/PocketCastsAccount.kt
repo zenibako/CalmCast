@@ -56,6 +56,27 @@ class PocketCastsAccount(context: Context) {
         writeMap(KEY_EPISODE_MAP, episodeMap() + entries)
     }
 
+    /** CalmCast episode ID -> the local `lastPlayed` Pocket Casts last received or supplied. */
+    fun episodeAcks(): Map<String, Long> =
+        readMap(KEY_EPISODE_ACKS).mapNotNull { (k, v) -> v.toLongOrNull()?.let { k to it } }.toMap()
+
+    fun putEpisodeAcks(entries: Map<String, Long>) {
+        if (entries.isEmpty()) return
+        synchronized(this) {
+            writeMap(KEY_EPISODE_ACKS, readMap(KEY_EPISODE_ACKS) + entries.mapValues { it.value.toString() })
+        }
+    }
+
+    /** When positions for a Pocket Casts podcast last synced without errors (0 = never). */
+    fun podcastSyncedAt(podcastUuid: String): Long =
+        readMap(KEY_PODCAST_SYNCED_AT)[podcastUuid]?.toLongOrNull() ?: 0L
+
+    fun setPodcastSyncedAt(podcastUuid: String, time: Long) {
+        synchronized(this) {
+            writeMap(KEY_PODCAST_SYNCED_AT, readMap(KEY_PODCAST_SYNCED_AT) + (podcastUuid to time.toString()))
+        }
+    }
+
     private fun readMap(key: String): Map<String, String> = try {
         prefs.getString(key, null)?.let { gson.fromJson<Map<String, String>>(it, mapType) } ?: emptyMap()
     } catch (e: Exception) {
@@ -75,5 +96,7 @@ class PocketCastsAccount(context: Context) {
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_PODCAST_MAP = "podcast_map"
         private const val KEY_EPISODE_MAP = "episode_map"
+        private const val KEY_EPISODE_ACKS = "episode_acks"
+        private const val KEY_PODCAST_SYNCED_AT = "podcast_synced_at"
     }
 }

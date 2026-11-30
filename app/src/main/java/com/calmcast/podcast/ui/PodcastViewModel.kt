@@ -1238,10 +1238,13 @@ class PodcastViewModel(
         _isPocketCastsBusy.value = true
         _pocketCastsStatus.value = "Syncing…"
         viewModelScope.launch {
-            // Save where we are first so the sync sees the latest local position.
+            // If something is playing, save where it is so the sync sees the latest position.
+            // A paused or restored episode is left alone: re-saving it would stamp it as a new
+            // local change and overwrite newer progress from Pocket Casts.
             val current = _currentEpisode.value
-            if (current != null && _currentPosition.longValue > 0) {
-                repository.savePlaybackPosition(current.id, _currentPosition.longValue)
+            if (current != null && _isPlaying.value) {
+                val position = mediaController?.currentPosition ?: _currentPosition.longValue
+                if (position > 0) repository.savePlaybackPosition(current.id, position)
             }
             val result = pocketCasts.sync { progress ->
                 viewModelScope.launch { _pocketCastsStatus.value = progress }
@@ -1256,6 +1259,7 @@ class PodcastViewModel(
                     val positions = playbackPositionDao.getPlaybackPositions(episodeIds)
                     _playbackPositions.value = _playbackPositions.value + positions.associateBy { it.episodeId }
                 }
+                applySyncedPositionToPausedEpisode()
             }.onFailure { e ->
                 Log.w(TAG, "Pocket Casts sync failed", e)
                 _pocketCastsStatus.value = e.message ?: "Sync failed"
@@ -1271,9 +1275,33 @@ class PodcastViewModel(
         val duration = (mediaController?.duration ?: 0L).takeIf { it > 0 } ?: _duration.longValue
         if (!completed && position <= 0) return
         viewModelScope.launch {
-            if (!completed) repository.savePlaybackPosition(episode.id, position)
+            if (!completed) {
+                // Re-save only if the position moved, so an unchanged position keeps its timestamp.
+                val saved = repository.getPlaybackPosition(episode.id)?.position
+                if (saved == null || kotlin.math.abs(saved - position) >= 1_000L) {
+                    repository.savePlaybackPosition(episode.id, position)
+                }
+            }
             pocketCasts.pushPosition(episode.id, position, duration, completed)
         }
+    }
+
+    /**
+     * If the loaded episode is paused and sync brought a different position from Pocket Casts,
+     * move the player there so resuming continues from the synced point.
+     */
+    private suspend fun applySyncedPositionToPausedEpisode() {
+        val episode = _currentEpisode.value ?: return
+        if (_isPlaying.value) return
+        val synced = repository.getPlaybackPosition(episode.id)?.position ?: return
+        val current = mediaController?.currentPosition ?: _currentPosition.longValue
+        if (kotlin.math.abs(synced - current) < 5_000L) return
+        val duration = (mediaController?.duration ?: 0L).takeIf { it > 0 } ?: _duration.longValue
+        // Finished elsewhere: start from the top, as playEpisode() does for >99% positions.
+        val target = if (duration > 0 && synced.toDouble() / duration > 0.99) 0L else synced
+        mediaController?.seekTo(target)
+        _currentPosition.longValue = target
+        persistSnapshot()
     }
 
     private fun registerPlaybackServiceErrorCallback() {

@@ -56,13 +56,19 @@ class PocketCastsSyncManager(
 
     suspend fun signIn(email: String, password: String): Result<Unit> = runCatching {
         val tokens = api.login(email.trim(), password)
+        sessionGeneration++
         account.clear()
         account.saveTokens(tokens.copy(email = tokens.email ?: email.trim()))
     }
 
     fun signOut() {
+        sessionGeneration++
         account.clear()
     }
+
+    /** Bumped on sign-out so a token refresh that was already in flight can't sign the account back in. */
+    @Volatile
+    private var sessionGeneration = 0
 
     /** [onProgress] gets short status lines such as "Adding podcasts (3 of 12)". */
     suspend fun sync(onProgress: (String) -> Unit = {}): Result<SyncSummary> = withContext(Dispatchers.IO) {
@@ -82,6 +88,7 @@ class PocketCastsSyncManager(
             try {
                 withAuth { token ->
                     val durationSeconds = (durationMs / 1000).coerceAtLeast(0)
+                    val sentLastPlayed = playbackPositionDao.getPlaybackPosition(episodeId)?.lastPlayed
                     api.updateEpisode(
                         token = token,
                         episodeUuid = episodeUuid,
@@ -90,6 +97,8 @@ class PocketCastsSyncManager(
                         durationSeconds = durationSeconds,
                         status = if (completed) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_IN_PROGRESS
                     )
+                    // Pocket Casts now has this position: only later local changes count as unsent.
+                    if (sentLastPlayed != null) account.putEpisodeAcks(mapOf(episodeId to sentLastPlayed))
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not send position for $episodeId", e)
@@ -99,7 +108,6 @@ class PocketCastsSyncManager(
 
     private suspend fun doSync(token: String, onProgress: (String) -> Unit): SyncSummary {
         val syncStartedAt = System.currentTimeMillis()
-        val lastSync = account.lastSyncAt
         var imported = 0
         var failures = 0
         var pulled = 0
@@ -143,7 +151,7 @@ class PocketCastsSyncManager(
         for ((localPodcastId, podcastUuid) in toSync) {
             onProgress("Syncing positions (${++done} of ${toSync.size})")
             try {
-                val (p, s) = syncPodcastPositions(token, localPodcastId, podcastUuid, lastSync, syncStartedAt)
+                val (p, s) = syncPodcastPositions(token, localPodcastId, podcastUuid, syncStartedAt)
                 pulled += p
                 pushed += s
             } catch (e: PocketCastsApi.AuthException) {
@@ -163,9 +171,11 @@ class PocketCastsSyncManager(
         token: String,
         localPodcastId: String,
         podcastUuid: String,
-        lastSync: Long,
         syncStartedAt: Long
     ): Pair<Int, Int> {
+        // When this podcast last synced completely. A failed run leaves it unchanged, so unsent
+        // local changes are still treated as unsent next time.
+        val podcastSyncedAt = account.podcastSyncedAt(podcastUuid)
         val localEpisodes = repository.getPodcastDetails(localPodcastId).first().getOrNull()?.episodes
             ?: return 0 to 0
         if (localEpisodes.isEmpty()) return 0 to 0
@@ -184,11 +194,16 @@ class PocketCastsSyncManager(
             matches[episode.id] = remote.uuid
         }
         account.putEpisodeMappings(matches.mapValues { (_, uuid) -> "$uuid|$podcastUuid" })
-        if (matches.isEmpty()) return 0 to 0
+        if (matches.isEmpty()) {
+            account.setPodcastSyncedAt(podcastUuid, syncStartedAt)
+            return 0 to 0
+        }
 
         val progress = api.episodeProgress(token, podcastUuid).associateBy { it.uuid }
         val localPositions = playbackPositionDao.getPlaybackPositions(matches.keys.toList()).associateBy { it.episodeId }
         val episodesById = localEpisodes.associateBy { it.id }
+        val acks = account.episodeAcks()
+        val newAcks = mutableMapOf<String, Long>()
 
         var pulled = 0
         var pushed = 0
@@ -200,10 +215,13 @@ class PocketCastsSyncManager(
             val localDurationMs = (DateTimeFormatter.parseDuration(episodesById[episodeId]?.duration) ?: 0L) * 1000
             val durationMs = localDurationMs.takeIf { it > 0 } ?: ((remote?.durationSeconds ?: 0L) * 1000)
 
-            val localChanged = local != null && local.position > 0 && local.lastPlayed > lastSync
-            // On the very first sync there is no common baseline, so Pocket Casts wins
-            // unless it has nothing for this episode.
-            val pushLocal = localChanged && (lastSync > 0 || remoteStatus == PocketCastsApi.STATUS_UNPLAYED)
+            // A local position is unsent if it changed after the last value Pocket Casts
+            // acknowledged for this episode (or, failing that, after this podcast last synced).
+            val baseline = acks[episodeId] ?: podcastSyncedAt
+            val localChanged = local != null && local.position > 0 && local.lastPlayed > baseline
+            // With no common baseline yet, Pocket Casts wins unless it has nothing for this episode.
+            val hasBaseline = acks.containsKey(episodeId) || podcastSyncedAt > 0
+            val pushLocal = localChanged && (hasBaseline || remoteStatus == PocketCastsApi.STATUS_UNPLAYED)
 
             if (pushLocal) {
                 val completed = durationMs > 0 && local!!.position.toDouble() / durationMs > 0.99
@@ -215,6 +233,7 @@ class PocketCastsSyncManager(
                     durationSeconds = durationMs / 1000,
                     status = if (completed) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_IN_PROGRESS
                 )
+                newAcks[episodeId] = local!!.lastPlayed
                 pushed++
                 continue
             }
@@ -229,9 +248,12 @@ class PocketCastsSyncManager(
             if (local == null || abs(local.position - targetMs) > POSITION_TOLERANCE_MS) {
                 // Stamp just before this sync so the pulled value is not sent back next time.
                 playbackPositionDao.insert(PlaybackPosition(episodeId, targetMs, syncStartedAt - 1))
+                newAcks[episodeId] = syncStartedAt - 1
                 pulled++
             }
         }
+        account.putEpisodeAcks(newAcks)
+        account.setPodcastSyncedAt(podcastUuid, syncStartedAt)
         return pulled to pushed
     }
 
@@ -248,12 +270,16 @@ class PocketCastsSyncManager(
     }
 
     private suspend fun refreshTokens(): String {
+        val generation = sessionGeneration
         val refresh = account.refreshToken
             ?: throw PocketCastsApi.AuthException("Pocket Casts sign-in expired. Sign in again.")
         val tokens = try {
             api.refresh(refresh)
         } catch (e: PocketCastsApi.AuthException) {
             throw PocketCastsApi.AuthException("Pocket Casts sign-in expired. Sign in again.")
+        }
+        if (generation != sessionGeneration || !account.isSignedIn) {
+            throw PocketCastsApi.AuthException("Signed out of Pocket Casts")
         }
         account.saveTokens(tokens)
         return tokens.accessToken
@@ -263,11 +289,22 @@ class PocketCastsSyncManager(
         private const val TAG = "PocketCastsSync"
         private const val POSITION_TOLERANCE_MS = 5_000L
 
+        /**
+         * Normalizes a feed or enclosure URL for matching. Scheme and host are case-insensitive,
+         * so they are lowercased (and http/https and "www." are ignored); the path and query are
+         * case-sensitive and kept as-is.
+         */
         internal fun normalizeUrl(url: String, keepQuery: Boolean = true): String {
-            var u = url.trim().lowercase()
-            u = u.removePrefix("https://").removePrefix("http://").removePrefix("www.")
-            if (!keepQuery) u = u.substringBefore('?')
-            return u.substringBefore('#').trimEnd('/')
+            var u = url.trim()
+            val schemeEnd = u.indexOf("://")
+            if (schemeEnd in 1..10) u = u.substring(schemeEnd + 3)
+            val hostEnd = u.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) u.length else it }
+            val host = u.substring(0, hostEnd).lowercase().removePrefix("www.")
+            var rest = u.substring(hostEnd).substringBefore('#')
+            if (!keepQuery) rest = rest.substringBefore('?')
+            val path = rest.substringBefore('?').trimEnd('/')
+            val query = rest.substringAfter('?', missingDelimiterValue = "")
+            return host + path + if (query.isNotEmpty()) "?$query" else ""
         }
 
         internal fun normalizeTitle(title: String): String =

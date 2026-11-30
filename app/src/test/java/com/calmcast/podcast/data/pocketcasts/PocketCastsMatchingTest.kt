@@ -32,4 +32,16 @@ class PocketCastsMatchingTest {
             PocketCastsSyncManager.normalizeTitle("episode 12: the return")
         )
     }
+
+    @Test
+    fun pathAndQueryKeepTheirCase() {
+        assertNotEquals(
+            PocketCastsSyncManager.normalizeUrl("https://cdn.example.com/EpisodeA.mp3"),
+            PocketCastsSyncManager.normalizeUrl("https://cdn.example.com/episodea.mp3")
+        )
+        assertEquals(
+            "cdn.example.com/Feed?Token=AbC",
+            PocketCastsSyncManager.normalizeUrl("HTTPS://WWW.CDN.Example.com/Feed/?Token=AbC#top")
+        )
+    }
 }

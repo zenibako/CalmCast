@@ -170,13 +170,14 @@ class PocketCastsApi(
         if (token != null) builder.header("Authorization", "Bearer $token")
         client.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
-            if (response.code == 401) throw AuthException("Pocket Casts sign-in expired")
             if (!response.isSuccessful) {
                 val message = runCatching { JSONObject(text).optString("errorMessage") }.getOrNull()
                 val isAuthCall = url.endsWith("/user/login_pocket_casts") || url.endsWith("/user/token")
                 if (isAuthCall && response.code in 400..403) {
-                    throw AuthException(message?.ifBlank { null } ?: "Pocket Casts rejected the request")
+                    // e.g. 401 {"errorMessage":"Email not found"} for a wrong email.
+                    throw AuthException(message?.ifBlank { null } ?: "Pocket Casts rejected the sign-in")
                 }
+                if (response.code == 401) throw AuthException("Pocket Casts sign-in expired")
                 throw IOException(message?.ifBlank { null } ?: "Pocket Casts request failed (${response.code})")
             }
             return if (text.isBlank()) JSONObject() else JSONObject(text)

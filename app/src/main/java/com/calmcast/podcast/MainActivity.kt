@@ -679,7 +679,16 @@ fun CalmCastApp(pipStateHolder: androidx.compose.runtime.MutableState<Boolean>, 
                             isWiFiOnlyDownloadsEnabled = viewModel.isWiFiOnlyDownloadsEnabled.value,
                             onWiFiOnlyDownloadsToggle = { enabled ->
                                 viewModel.setWiFiOnlyDownloadsEnabled(enabled)
-                            }
+                            },
+                            pocketCastsEmail = viewModel.pocketCastsEmail.value,
+                            isPocketCastsBusy = viewModel.isPocketCastsBusy.value,
+                            pocketCastsStatus = viewModel.pocketCastsStatus.value,
+                            pocketCastsLastSyncAt = viewModel.pocketCastsLastSyncAt.value,
+                            onPocketCastsSignIn = { email, password ->
+                                viewModel.signInToPocketCasts(email, password)
+                            },
+                            onPocketCastsSyncNow = { viewModel.syncPocketCasts() },
+                            onPocketCastsSignOut = { viewModel.signOutOfPocketCasts() }
                         )
                     }
                 }

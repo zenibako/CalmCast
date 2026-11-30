@@ -53,12 +53,19 @@ fun SettingsScreen(
     isAutoPlayNextEpisodeEnabled: Boolean = false,
     onAutoPlayNextEpisodeToggle: (Boolean) -> Unit = {},
     isWiFiOnlyDownloadsEnabled: Boolean,
-    onWiFiOnlyDownloadsToggle: (Boolean) -> Unit = {}
+    onWiFiOnlyDownloadsToggle: (Boolean) -> Unit = {},
+    pocketCastsEmail: String? = null,
+    isPocketCastsBusy: Boolean = false,
+    pocketCastsStatus: String? = null,
+    pocketCastsLastSyncAt: Long = 0L,
+    onPocketCastsSignIn: (String, String) -> Unit = { _, _ -> },
+    onPocketCastsSyncNow: () -> Unit = {},
+    onPocketCastsSignOut: () -> Unit = {}
 ) {
     val skipOptions = listOf(5, 10, 15, 30)
     val sleepTimerOptions = listOf(5, 10, 15, 30, 45, 60)
     val downloadLocationOptions = listOf(DownloadLocation.INTERNAL, DownloadLocation.EXTERNAL)
-    val tabOptions = listOf("Player", "Downloads", "UI")
+    val tabOptions = listOf("Player", "Downloads", "UI", "Sync")
     var selectedTab by remember { mutableIntStateOf(0) }
     
     // Local state to track playback speed for UI updates
@@ -353,6 +360,20 @@ fun SettingsScreen(
                                 modifier = Modifier.padding(start = 8.dp)
                             )
                         }
+                    }
+                }
+
+                if (selectedTab == 3) {
+                    item {
+                        PocketCastsSettings(
+                            signedInEmail = pocketCastsEmail,
+                            isBusy = isPocketCastsBusy,
+                            status = pocketCastsStatus,
+                            lastSyncAt = pocketCastsLastSyncAt,
+                            onSignIn = onPocketCastsSignIn,
+                            onSyncNow = onPocketCastsSyncNow,
+                            onSignOut = onPocketCastsSignOut
+                        )
                     }
                 }
 

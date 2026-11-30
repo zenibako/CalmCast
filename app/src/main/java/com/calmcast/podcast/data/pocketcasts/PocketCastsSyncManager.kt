@@ -64,9 +64,10 @@ class PocketCastsSyncManager(
         account.clear()
     }
 
-    suspend fun sync(): Result<SyncSummary> = withContext(Dispatchers.IO) {
+    /** [onProgress] gets short status lines such as "Adding podcasts (3 of 12)". */
+    suspend fun sync(onProgress: (String) -> Unit = {}): Result<SyncSummary> = withContext(Dispatchers.IO) {
         if (!account.isSignedIn) return@withContext Result.failure(IllegalStateException("Not signed in to Pocket Casts"))
-        syncMutex.withLock { runCatching { withAuth { token -> doSync(token) } } }
+        syncMutex.withLock { runCatching { withAuth { token -> doSync(token, onProgress) } } }
     }
 
     /**
@@ -96,7 +97,7 @@ class PocketCastsSyncManager(
         }
     }
 
-    private suspend fun doSync(token: String): SyncSummary {
+    private suspend fun doSync(token: String, onProgress: (String) -> Unit): SyncSummary {
         val syncStartedAt = System.currentTimeMillis()
         val lastSync = account.lastSyncAt
         var imported = 0
@@ -105,20 +106,24 @@ class PocketCastsSyncManager(
         var pushed = 0
 
         // 1. Subscriptions: match Pocket Casts podcasts to CalmCast ones by feed URL, import the rest.
+        onProgress("Getting your Pocket Casts podcasts…")
         val remotePodcasts = api.subscribedPodcasts(token)
+        Log.i(TAG, "Pocket Casts has ${remotePodcasts.size} subscriptions")
         val feedUrls = api.exportFeedUrls(remotePodcasts.map { it.uuid })
+        Log.i(TAG, "Got ${feedUrls.size} feed URLs")
         val localByFeed = subscriptionManager.getSubscriptions()
             .filter { !it.feedUrl.isNullOrBlank() }
             .associateBy { normalizeUrl(it.feedUrl!!) }
 
         val podcastMap = account.podcastMap().toMutableMap()
+        val toImport = mutableListOf<Pair<PocketCastsApi.RemotePodcast, String>>()
         for (remote in remotePodcasts) {
             val feedUrl = feedUrls[remote.uuid] ?: continue
             val local = localByFeed[normalizeUrl(feedUrl)]
-            if (local != null) {
-                podcastMap[local.id] = remote.uuid
-                continue
-            }
+            if (local != null) podcastMap[local.id] = remote.uuid else toImport += remote to feedUrl
+        }
+        toImport.forEachIndexed { index, (remote, feedUrl) ->
+            onProgress("Adding podcasts (${index + 1} of ${toImport.size})")
             repository.subscribeToRSSUrl(feedUrl)
                 .onSuccess { podcast ->
                     podcastMap[podcast.id] = remote.uuid
@@ -133,8 +138,10 @@ class PocketCastsSyncManager(
 
         // 2. Playback positions for every matched podcast that is still subscribed in CalmCast.
         val subscribedIds = subscriptionManager.getSubscribedPodcastIds().toSet()
-        for ((localPodcastId, podcastUuid) in podcastMap) {
-            if (localPodcastId !in subscribedIds) continue
+        val toSync = podcastMap.filterKeys { it in subscribedIds }
+        var done = 0
+        for ((localPodcastId, podcastUuid) in toSync) {
+            onProgress("Syncing positions (${++done} of ${toSync.size})")
             try {
                 val (p, s) = syncPodcastPositions(token, localPodcastId, podcastUuid, lastSync, syncStartedAt)
                 pulled += p

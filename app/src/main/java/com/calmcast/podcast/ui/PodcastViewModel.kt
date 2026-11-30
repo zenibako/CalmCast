@@ -1243,7 +1243,9 @@ class PodcastViewModel(
             if (current != null && _currentPosition.longValue > 0) {
                 repository.savePlaybackPosition(current.id, _currentPosition.longValue)
             }
-            val result = pocketCasts.sync()
+            val result = pocketCasts.sync { progress ->
+                viewModelScope.launch { _pocketCastsStatus.value = progress }
+            }
             _isPocketCastsBusy.value = false
             result.onSuccess { summary ->
                 _pocketCastsStatus.value = summary.describe()

@@ -27,6 +27,12 @@ class PocketCastsAccount(context: Context) {
         get() = prefs.getLong(KEY_LAST_SYNC_AT, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_AT, value).apply()
 
+    /** Random ID Pocket Casts uses to tell this phone's changes apart from other devices'. */
+    val deviceId: String
+        get() = prefs.getString(KEY_DEVICE_ID, null) ?: java.util.UUID.randomUUID().toString().also {
+            prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+        }
+
     fun saveTokens(tokens: PocketCastsApi.Tokens) {
         prefs.edit()
             .apply { tokens.email?.let { putString(KEY_EMAIL, it) } }
@@ -97,6 +103,7 @@ class PocketCastsAccount(context: Context) {
         private const val KEY_PODCAST_MAP = "podcast_map"
         private const val KEY_EPISODE_MAP = "episode_map"
         private const val KEY_EPISODE_ACKS = "episode_acks"
+        private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_PODCAST_SYNCED_AT = "podcast_synced_at"
     }
 }

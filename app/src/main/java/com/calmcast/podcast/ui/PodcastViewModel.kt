@@ -23,7 +23,9 @@ import com.calmcast.podcast.PlaybackService
 import com.calmcast.podcast.PlaybackError
 import com.calmcast.podcast.api.FeedGoneException
 import com.calmcast.podcast.api.FeedNotFoundException
+import com.calmcast.podcast.data.EpisodeState
 import com.calmcast.podcast.data.NowPlayingStorage
+import com.calmcast.podcast.data.PodcastDatabase
 import com.calmcast.podcast.data.PodcastSnapshot
 import com.calmcast.podcast.data.PlaybackPosition
 import com.calmcast.podcast.data.PlaybackPositionDao
@@ -78,6 +80,7 @@ class PodcastViewModel(
     }
 
     private val subscriptionManager = SubscriptionManager(application, podcastDao)
+    private val episodeStateDao = PodcastDatabase.getDatabase(application).episodeStateDao()
     private val repository = PodcastRepository(
         com.calmcast.podcast.api.ItunesApiService(createCachedHttpClient()),
         subscriptionManager,
@@ -89,8 +92,13 @@ class PodcastViewModel(
         PocketCastsAccount(application),
         repository,
         subscriptionManager,
-        playbackPositionDao
+        playbackPositionDao,
+        episodeStateDao
     )
+
+    /** Played/archived flags for episodes that have any, by episode id. */
+    private val _episodeStates = mutableStateOf<Map<String, EpisodeState>>(emptyMap())
+    val episodeStates: State<Map<String, EpisodeState>> = _episodeStates
 
     private val _pocketCastsEmail = mutableStateOf(pocketCasts.email.takeIf { pocketCasts.isSignedIn })
     val pocketCastsEmail: State<String?> = _pocketCastsEmail
@@ -258,6 +266,7 @@ class PodcastViewModel(
         loadInitialData()
         restoreState() // Restore playback state on cold start
         observeDownloads()
+        observeEpisodeStates()
         initializeMediaController()
         registerPlaybackServiceErrorCallback()
         loadSettings()
@@ -425,7 +434,7 @@ class PodcastViewModel(
             _isPlayerReady.value = playbackState == Player.STATE_READY
             _isBuffering.value = playbackState == Player.STATE_BUFFERING
             if (playbackState == Player.STATE_ENDED) {
-                pushCurrentPositionToPocketCasts(completed = true)
+                _currentEpisode.value?.let { setEpisodePlayed(it, played = true) }
             }
             if (playbackState == Player.STATE_ENDED && settingsManager.isAutoPlayNextEpisodeEnabledSync()) {
                 var handled = false
@@ -1227,7 +1236,7 @@ class PodcastViewModel(
     }
 
     fun signOutOfPocketCasts() {
-        pocketCasts.signOut()
+        viewModelScope.launch { pocketCasts.signOut() }
         _pocketCastsEmail.value = null
         _pocketCastsLastSyncAt.longValue = 0L
         _pocketCastsStatus.value = null
@@ -1266,6 +1275,58 @@ class PodcastViewModel(
                 if (!pocketCasts.isSignedIn) _pocketCastsEmail.value = null
             }
         }
+    }
+
+    /**
+     * Marks an episode played or unplayed, here and in Pocket Casts. Unplayed also starts it
+     * over from the beginning.
+     */
+    fun setEpisodePlayed(episode: Episode, played: Boolean) {
+        // Read before suspending: when playback has just ended the player moves on right after.
+        val durationMs = episodeDurationMs(episode)
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            episodeStateDao.insertIfMissing(EpisodeState(episode.id))
+            // Unplayed: reset the position before flagging, so an interruption can't leave an
+            // unplayed episode that still resumes part-way.
+            if (!played) {
+                // If it's loaded in the player, move the player back too, or the next position
+                // save would put the old position back.
+                if (_currentEpisode.value?.id == episode.id) {
+                    mediaController?.seekTo(0L)
+                    _currentPosition.longValue = 0L
+                }
+                repository.savePlaybackPosition(episode.id, 0L)
+                _playbackPositions.value = _playbackPositions.value + (episode.id to PlaybackPosition(episode.id, 0L, now))
+                if (_currentEpisode.value?.id == episode.id) persistSnapshot()
+            }
+            episodeStateDao.setPlayedLocally(episode.id, played, now)
+            pocketCasts.pushEpisodeState(episode.id, durationMs)
+        }
+    }
+
+    /** Archives or unarchives an episode, here and in Pocket Casts. */
+    fun setEpisodeArchived(episode: Episode, archived: Boolean) {
+        val durationMs = episodeDurationMs(episode)
+        viewModelScope.launch {
+            episodeStateDao.insertIfMissing(EpisodeState(episode.id))
+            episodeStateDao.setArchivedLocally(episode.id, archived, System.currentTimeMillis())
+            pocketCasts.pushEpisodeState(episode.id, durationMs)
+        }
+    }
+
+    private fun episodeDurationMs(episode: Episode): Long {
+        val playerDuration = if (_currentEpisode.value?.id == episode.id) {
+            (mediaController?.duration ?: 0L).takeIf { it > 0 } ?: _duration.longValue
+        } else 0L
+        return playerDuration.takeIf { it > 0 }
+            ?: ((com.calmcast.podcast.utils.DateTimeFormatter.parseDuration(episode.duration) ?: 0L) * 1000)
+    }
+
+    private fun observeEpisodeStates() {
+        episodeStateDao.observeMarked()
+            .onEach { states -> _episodeStates.value = states.associateBy { it.episodeId } }
+            .launchIn(viewModelScope)
     }
 
     private fun pushCurrentPositionToPocketCasts(completed: Boolean) {

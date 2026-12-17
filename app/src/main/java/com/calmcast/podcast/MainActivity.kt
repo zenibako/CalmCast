@@ -566,6 +566,7 @@ fun CalmCastApp(pipStateHolder: androidx.compose.runtime.MutableState<Boolean>, 
                                 episodes = episodes,
                                 downloads = downloads,
                                 playbackPositions = playbackPositions,
+                                episodeStates = viewModel.episodeStates.value,
                                 isLoadingEpisodes = isLoadingEpisodes,
                                 isBuffering = viewModel.isBuffering.value,
                                 currentPlayingEpisodeId = viewModel.currentEpisode.value?.id,
@@ -589,6 +590,12 @@ fun CalmCastApp(pipStateHolder: androidx.compose.runtime.MutableState<Boolean>, 
                                 },
                                 onRefreshClick = {
                                     viewModel.refreshPodcastEpisodes(podcast.id)
+                                },
+                                onSetPlayed = { episode: Episode, played: Boolean ->
+                                    viewModel.setEpisodePlayed(episode, played)
+                                },
+                                onSetArchived = { episode: Episode, archived: Boolean ->
+                                    viewModel.setEpisodeArchived(episode, archived)
                                 },
                                 removeDividers = viewModel.removeHorizontalDividers.value
                             )

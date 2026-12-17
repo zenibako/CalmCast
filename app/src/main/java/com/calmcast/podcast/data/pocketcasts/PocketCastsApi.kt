@@ -41,7 +41,8 @@ class PocketCastsApi(
         val uuid: String,
         val playedUpToSeconds: Long,
         val durationSeconds: Long,
-        val playingStatus: Int
+        val playingStatus: Int,
+        val isArchived: Boolean
     )
 
     /** Episode metadata from the podcast cache server, used to match against the RSS feed. */
@@ -120,7 +121,9 @@ class PocketCastsApi(
                     uuid = uuid,
                     playedUpToSeconds = e.optLong("playedUpTo", 0L),
                     durationSeconds = e.optLong("duration", 0L),
-                    playingStatus = e.optInt("playingStatus", STATUS_UNPLAYED)
+                    playingStatus = e.optInt("playingStatus", STATUS_UNPLAYED),
+                    // The API calls archived episodes "deleted".
+                    isArchived = e.optBoolean("isDeleted", false)
                 )
             }
         }
@@ -162,6 +165,38 @@ class PocketCastsApi(
         Unit
     }
 
+    /** One archive change to send: [modifiedAt] is when it was made in CalmCast (epoch ms). */
+    data class ArchiveChange(
+        val episodeUuid: String,
+        val podcastUuid: String,
+        val archived: Boolean,
+        val modifiedAt: Long
+    )
+
+    /**
+     * Sends archive changes. Pocket Casts only accepts these through its protobuf sync
+     * endpoint (`/user/sync/update`, `SyncUpdateRequest` in the Pocket Casts apps'
+     * sync_api.proto), so the request is encoded by hand here. The response, which lists
+     * other changes on the account, is not needed and is ignored.
+     */
+    suspend fun updateArchived(token: String, deviceId: String, changes: List<ArchiveChange>) =
+        withContext(Dispatchers.IO) {
+            if (changes.isEmpty()) return@withContext
+            val body = encodeArchiveRequest(deviceId, changes, System.currentTimeMillis())
+            val httpRequest = Request.Builder()
+                .url("$API_URL/user/sync/update")
+                .header("User-Agent", USER_AGENT)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", PROTOBUF_TYPE)
+                .post(body.toRequestBody(PROTOBUF_TYPE.toMediaType()))
+                .build()
+            client.newCall(httpRequest).execute().use { response ->
+                if (response.code == 401) throw AuthException("Pocket Casts sign-in expired")
+                if (!response.isSuccessful) throw IOException("Archive sync failed (${response.code})")
+            }
+            Unit
+        }
+
     private fun postJson(url: String, body: JSONObject, token: String?): JSONObject {
         val builder = Request.Builder()
             .url(url)
@@ -196,6 +231,23 @@ class PocketCastsApi(
     }
 
     companion object {
+        /** Encodes a `SyncUpdateRequest` carrying one episode record per archive change. */
+        internal fun encodeArchiveRequest(deviceId: String, changes: List<ArchiveChange>, now: Long): ByteArray {
+            val request = ProtoWriter()
+                .int64(1, now) // device_utc_time_ms
+                .int64(2, now) // last_modified: only ask for changes from now on
+                .string(4, deviceId)
+            for (change in changes) {
+                val episode = ProtoWriter()
+                    .string(1, change.episodeUuid)
+                    .string(2, change.podcastUuid)
+                    .message(3, ProtoWriter().bool(1, change.archived)) // is_deleted (BoolValue)
+                    .message(4, ProtoWriter().int64(1, change.modifiedAt)) // is_deleted_modified (Int64Value)
+                request.message(5, ProtoWriter().message(2, episode)) // records: Record { episode }
+            }
+            return request.toByteArray()
+        }
+
         const val STATUS_UNPLAYED = 1
         const val STATUS_IN_PROGRESS = 2
         const val STATUS_COMPLETE = 3
@@ -207,6 +259,7 @@ class PocketCastsApi(
         private const val MODEL = "mobile"
         private const val USER_AGENT = "CalmCast/1.0 (Android; Podcast Player)"
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        private const val PROTOBUF_TYPE = "application/x-protobuf"
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)

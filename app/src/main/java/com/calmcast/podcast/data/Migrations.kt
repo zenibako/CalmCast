@@ -97,4 +97,13 @@ object Migrations {
             )
         }
     }
+
+    val MIGRATION_14_15 = object : Migration(14, 15) {
+        override fun migrate(database: SupportSQLiteDatabase) {
+            database.execSQL(
+                "CREATE TABLE IF NOT EXISTS `episode_state` (`episodeId` TEXT NOT NULL, `played` INTEGER NOT NULL, " +
+                    "`archived` INTEGER NOT NULL, `playedModified` INTEGER, `archivedModified` INTEGER, PRIMARY KEY(`episodeId`))"
+            )
+        }
+    }
 }

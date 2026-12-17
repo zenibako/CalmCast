@@ -1,6 +1,8 @@
 package com.calmcast.podcast.ui.podcastdetail
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.material3.MaterialTheme
 import com.mudita.mmd.components.bottom_sheet.ModalBottomSheetMMD
 import com.calmapps.calmcast.R
+import com.calmcast.podcast.data.EpisodeState
 import com.calmcast.podcast.data.PlaybackPosition
 import com.calmcast.podcast.data.PodcastRepository.Episode
 import com.calmcast.podcast.data.Podcast
@@ -66,6 +69,7 @@ fun PodcastDetailScreen(
     episodes: List<Episode> = emptyList(),
     downloads: List<Download> = emptyList(),
     playbackPositions: Map<String, PlaybackPosition> = emptyMap(),
+    episodeStates: Map<String, EpisodeState> = emptyMap(),
     isLoadingEpisodes: Boolean = false,
     isBuffering: Boolean = false,
     currentPlayingEpisodeId: String? = null,
@@ -76,12 +80,42 @@ fun PodcastDetailScreen(
     onCancelClick: (Episode) -> Unit = {},
     onResumeClick: (Episode) -> Unit = {},
     onRefreshClick: () -> Unit = {},
+    onSetPlayed: (Episode, Boolean) -> Unit = { _, _ -> },
+    onSetArchived: (Episode, Boolean) -> Unit = { _, _ -> },
     removeDividers: Boolean = false
 ) {
     val showDescriptionModal = remember { mutableStateOf(false) }
     var isDescriptionTruncated by remember { mutableStateOf(false) }
 
     var selectedEpisodeForInfo by remember { mutableStateOf<Episode?>(null) }
+    var selectedEpisodeForActions by remember { mutableStateOf<Episode?>(null) }
+    var showArchived by remember(podcast.id) { mutableStateOf(false) }
+
+    val archivedCount = remember(episodes, episodeStates) { episodes.count { episodeStates[it.id]?.archived == true } }
+    val visibleEpisodes = remember(episodes, episodeStates, showArchived) {
+        if (showArchived) episodes else episodes.filter { episodeStates[it.id]?.archived != true }
+    }
+
+    selectedEpisodeForActions?.let { episode ->
+        val state = episodeStates[episode.id]
+        ModalBottomSheetMMD(
+            onDismissRequest = { selectedEpisodeForActions = null }
+        ) {
+            EpisodeActions(
+                episode = episode,
+                isPlayed = state?.played == true,
+                isArchived = state?.archived == true,
+                onSetPlayed = { played ->
+                    onSetPlayed(episode, played)
+                    selectedEpisodeForActions = null
+                },
+                onSetArchived = { archived ->
+                    onSetArchived(episode, archived)
+                    selectedEpisodeForActions = null
+                }
+            )
+        }
+    }
 
     if (showDescriptionModal.value) {
         ModalBottomSheetMMD(
@@ -172,7 +206,7 @@ fun PodcastDetailScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Episodes (${episodes.size})",
+                    text = "Episodes (${visibleEpisodes.size})",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -238,16 +272,20 @@ fun PodcastDetailScreen(
                 }
 
                 else -> {
-                    itemsIndexed(episodes, key = { _, episode -> episode.id }) { index, episode ->
+                    itemsIndexed(visibleEpisodes, key = { _, episode -> episode.id }) { index, episode ->
                         val download = downloadsByEpisodeId[episode.id]
                         val playbackPosition = playbackPositions[episode.id]
                         val isCurrentlyPlaying = episode.id == currentPlayingEpisodeId
+                        val state = episodeStates[episode.id]
 
                         EpisodeItem(
                             episode = episode,
                             download = download,
-                            isLastItem = index == episodes.lastIndex,
+                            isLastItem = index == visibleEpisodes.lastIndex,
                             playbackPosition = playbackPosition,
+                            isPlayed = state?.played == true,
+                            isArchived = state?.archived == true,
+                            onLongClick = { selectedEpisodeForActions = episode },
                             isCurrentlyPlaying = isCurrentlyPlaying,
                             isBuffering = isBuffering && isCurrentlyPlaying,
                             onClick = { onEpisodeClick(episode) },
@@ -260,13 +298,66 @@ fun PodcastDetailScreen(
                             removeDividers = removeDividers,
                         )
                     }
+                    if (archivedCount > 0) {
+                        item(key = "archived-toggle") {
+                            Text(
+                                text = if (showArchived) "Hide archived" else "Show $archivedCount archived",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showArchived = !showArchived }
+                                    .padding(vertical = 8.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Mark played/unplayed and archive/unarchive, shown in a sheet on long-press. */
+@Composable
+fun EpisodeActions(
+    episode: Episode,
+    isPlayed: Boolean,
+    isArchived: Boolean,
+    onSetPlayed: (Boolean) -> Unit,
+    onSetArchived: (Boolean) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+    ) {
+        Text(
+            text = episode.title.takeIf { it.isNotBlank() } ?: "Episode",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 16.dp, bottom = 8.dp)
+        )
+        EpisodeActionRow(if (isPlayed) "Mark as unplayed" else "Mark as played") { onSetPlayed(!isPlayed) }
+        HorizontalDividerMMD(thickness = 1.dp)
+        EpisodeActionRow(if (isArchived) "Unarchive" else "Archive") { onSetArchived(!isArchived) }
+    }
+}
+
+@Composable
+private fun EpisodeActionRow(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        fontSize = 18.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 16.dp)
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun EpisodeItem(
     episode: Episode,
@@ -275,8 +366,11 @@ fun EpisodeItem(
     playbackPosition: PlaybackPosition?,
     isCurrentlyPlaying: Boolean,
     isBuffering: Boolean = false,
+    isPlayed: Boolean = false,
+    isArchived: Boolean = false,
     showPodcastName: Boolean = false,
     onClick: () -> Unit = {},
+    onLongClick: (() -> Unit)? = null,
     onDownloadClick: () -> Unit = {},
     onDeleteClick: () -> Unit = {},
     onPauseClick: () -> Unit = {},
@@ -316,7 +410,7 @@ fun EpisodeItem(
     Column(
         modifier = Modifier
             .padding(start = 0.dp, end = 0.dp, top = 0.dp, bottom = 0.dp)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -528,13 +622,13 @@ fun EpisodeItem(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = formattedDate,
+                                    text = if (isArchived) "$formattedDate · Archived" else formattedDate,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Normal
                                 )
 
                                 Text(
-                                    text = durationText,
+                                    text = if (isPlayed) "Played" else durationText,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Normal
                                 )

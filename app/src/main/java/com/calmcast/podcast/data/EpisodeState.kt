@@ -25,8 +25,31 @@ data class EpisodeState(
 
 @Dao
 interface EpisodeStateDao {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(state: EpisodeState)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfMissing(state: EpisodeState)
+
+    // Single-statement updates, so a change made while sync is running is never overwritten
+    // by a stale copy of the row.
+
+    @Query("UPDATE episode_state SET played = :played, playedModified = :modified WHERE episodeId = :episodeId")
+    suspend fun setPlayedLocally(episodeId: String, played: Boolean, modified: Long)
+
+    @Query("UPDATE episode_state SET archived = :archived, archivedModified = :modified WHERE episodeId = :episodeId")
+    suspend fun setArchivedLocally(episodeId: String, archived: Boolean, modified: Long)
+
+    /** Applies a Pocket Casts value only if there is no unsent local change. Returns rows changed. */
+    @Query("UPDATE episode_state SET played = :played WHERE episodeId = :episodeId AND playedModified IS NULL AND played != :played")
+    suspend fun pullPlayed(episodeId: String, played: Boolean): Int
+
+    @Query("UPDATE episode_state SET archived = :archived WHERE episodeId = :episodeId AND archivedModified IS NULL AND archived != :archived")
+    suspend fun pullArchived(episodeId: String, archived: Boolean): Int
+
+    /** Marks a played change as sent, unless it was changed again since [sent]. */
+    @Query("UPDATE episode_state SET playedModified = NULL WHERE episodeId = :episodeId AND playedModified = :sent")
+    suspend fun clearPlayedModified(episodeId: String, sent: Long)
+
+    @Query("UPDATE episode_state SET archivedModified = NULL WHERE episodeId = :episodeId AND archivedModified = :sent")
+    suspend fun clearArchivedModified(episodeId: String, sent: Long)
 
     @Query("SELECT * FROM episode_state WHERE episodeId = :episodeId")
     suspend fun get(episodeId: String): EpisodeState?

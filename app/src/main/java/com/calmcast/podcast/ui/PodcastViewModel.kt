@@ -1284,11 +1284,18 @@ class PodcastViewModel(
     fun setEpisodePlayed(episode: Episode, played: Boolean) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val current = episodeStateDao.get(episode.id) ?: EpisodeState(episode.id)
-            episodeStateDao.upsert(current.copy(played = played, playedModified = now))
+            episodeStateDao.insertIfMissing(EpisodeState(episode.id))
+            episodeStateDao.setPlayedLocally(episode.id, played, now)
             if (!played) {
+                // If it's loaded in the player, move the player back too, or the next position
+                // save would put the old position back.
+                if (_currentEpisode.value?.id == episode.id) {
+                    mediaController?.seekTo(0L)
+                    _currentPosition.longValue = 0L
+                }
                 repository.savePlaybackPosition(episode.id, 0L)
                 _playbackPositions.value = _playbackPositions.value + (episode.id to PlaybackPosition(episode.id, 0L, now))
+                if (_currentEpisode.value?.id == episode.id) persistSnapshot()
             }
             pocketCasts.pushEpisodeState(episode.id, episodeDurationMs(episode))
         }
@@ -1297,8 +1304,8 @@ class PodcastViewModel(
     /** Archives or unarchives an episode, here and in Pocket Casts. */
     fun setEpisodeArchived(episode: Episode, archived: Boolean) {
         viewModelScope.launch {
-            val current = episodeStateDao.get(episode.id) ?: EpisodeState(episode.id)
-            episodeStateDao.upsert(current.copy(archived = archived, archivedModified = System.currentTimeMillis()))
+            episodeStateDao.insertIfMissing(EpisodeState(episode.id))
+            episodeStateDao.setArchivedLocally(episode.id, archived, System.currentTimeMillis())
             pocketCasts.pushEpisodeState(episode.id, episodeDurationMs(episode))
         }
     }

@@ -323,7 +323,7 @@ class PocketCastsSyncManager(
 
             if (local?.playedModified != null) {
                 val durationMs = durationOf(episodeId, remote)
-                sendPlayed(token, remoteUuid, podcastUuid, local.played, durationMs)
+                sendPlayed(token, episodeId, remoteUuid, podcastUuid, local.played, durationMs)
                 clearPlayedModified(episodeId, local.playedModified)
                 progress[remoteUuid] = PocketCastsApi.RemoteProgress(
                     uuid = remoteUuid,
@@ -351,13 +351,11 @@ class PocketCastsSyncManager(
             val pulledPlayed = local?.playedModified == null && played != (local?.played ?: false)
             val pulledArchived = local?.archivedModified == null && archived != (local?.archived ?: false)
             if (pulledPlayed || pulledArchived) {
-                val applied = updateIfUnchanged(episodeId, local) { current ->
-                    current.copy(
-                        played = if (pulledPlayed) played else current.played,
-                        archived = if (pulledArchived) archived else current.archived
-                    )
-                }
-                if (applied) pulled++
+                episodeStateDao.insertIfMissing(EpisodeState(episodeId))
+                var changed = 0
+                if (pulledPlayed) changed += episodeStateDao.pullPlayed(episodeId, played)
+                if (pulledArchived) changed += episodeStateDao.pullArchived(episodeId, archived)
+                if (changed > 0) pulled++
             }
         }
         if (archiveChanges.isNotEmpty()) {
@@ -381,7 +379,7 @@ class PocketCastsSyncManager(
                 withAuth { token ->
                     val state = episodeStateDao.get(episodeId) ?: return@withAuth
                     state.playedModified?.let { modified ->
-                        sendPlayed(token, episodeUuid, podcastUuid, state.played, durationMs)
+                        sendPlayed(token, episodeId, episodeUuid, podcastUuid, state.played, durationMs)
                         clearPlayedModified(episodeId, modified)
                     }
                     state.archivedModified?.let { modified ->
@@ -399,7 +397,19 @@ class PocketCastsSyncManager(
         }
     }
 
-    private suspend fun sendPlayed(token: String, episodeUuid: String, podcastUuid: String, played: Boolean, durationMs: Long) {
+    /**
+     * Sends a played/unplayed change. The saved position is acknowledged with it, so the
+     * position pass doesn't then send an older partial position that would undo it.
+     */
+    private suspend fun sendPlayed(
+        token: String,
+        episodeId: String,
+        episodeUuid: String,
+        podcastUuid: String,
+        played: Boolean,
+        durationMs: Long
+    ) {
+        val savedLastPlayed = playbackPositionDao.getPlaybackPosition(episodeId)?.lastPlayed
         val durationSeconds = (durationMs / 1000).coerceAtLeast(0)
         api.updateEpisode(
             token = token,
@@ -409,30 +419,14 @@ class PocketCastsSyncManager(
             durationSeconds = durationSeconds,
             status = if (played) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_UNPLAYED
         )
+        if (savedLastPlayed != null) account.putEpisodeAcks(mapOf(episodeId to savedLastPlayed))
     }
 
-    /** Clears the pending flag unless the user changed the state again while it was being sent. */
-    private suspend fun clearPlayedModified(episodeId: String, sent: Long) {
-        val current = episodeStateDao.get(episodeId) ?: return
-        if (current.playedModified == sent) episodeStateDao.upsert(current.copy(playedModified = null))
-    }
+    private suspend fun clearPlayedModified(episodeId: String, sent: Long) =
+        episodeStateDao.clearPlayedModified(episodeId, sent)
 
-    private suspend fun clearArchivedModified(episodeId: String, sent: Long) {
-        val current = episodeStateDao.get(episodeId) ?: return
-        if (current.archivedModified == sent) episodeStateDao.upsert(current.copy(archivedModified = null))
-    }
-
-    /** Applies a pulled state unless the row changed locally since [snapshot] was read. */
-    private suspend fun updateIfUnchanged(
-        episodeId: String,
-        snapshot: EpisodeState?,
-        change: (EpisodeState) -> EpisodeState
-    ): Boolean {
-        val current = episodeStateDao.get(episodeId)
-        if (current != snapshot) return false
-        episodeStateDao.upsert(change(current ?: EpisodeState(episodeId)))
-        return true
-    }
+    private suspend fun clearArchivedModified(episodeId: String, sent: Long) =
+        episodeStateDao.clearArchivedModified(episodeId, sent)
 
     private fun durationMs(localDuration: String?, remote: PocketCastsApi.RemoteProgress?): Long {
         val localMs = (DateTimeFormatter.parseDuration(localDuration) ?: 0L) * 1000

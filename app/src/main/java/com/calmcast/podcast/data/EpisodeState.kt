@@ -46,10 +46,14 @@ interface EpisodeStateDao {
 
     /** Marks a played change as sent, unless it was changed again since [sent]. */
     @Query("UPDATE episode_state SET playedModified = NULL WHERE episodeId = :episodeId AND playedModified = :sent")
-    suspend fun clearPlayedModified(episodeId: String, sent: Long)
+    suspend fun clearPlayedModified(episodeId: String, sent: Long): Int
 
     @Query("UPDATE episode_state SET archivedModified = NULL WHERE episodeId = :episodeId AND archivedModified = :sent")
     suspend fun clearArchivedModified(episodeId: String, sent: Long)
+
+    /** Drops every unsent change, so none of them reaches a different Pocket Casts account. */
+    @Query("UPDATE episode_state SET playedModified = NULL, archivedModified = NULL")
+    suspend fun clearAllPending()
 
     @Query("SELECT * FROM episode_state WHERE episodeId = :episodeId")
     suspend fun get(episodeId: String): EpisodeState?

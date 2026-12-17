@@ -70,9 +70,11 @@ class PocketCastsSyncManager(
         account.saveTokens(tokens.copy(email = tokens.email ?: email.trim()))
     }
 
-    fun signOut() {
+    suspend fun signOut() {
         sessionGeneration++
         account.clear()
+        // Unsent played/archived changes belong to the account they were made under.
+        episodeStateDao.clearAllPending()
     }
 
     /** Bumped on sign-out so a token refresh that was already in flight can't sign the account back in. */
@@ -176,7 +178,7 @@ class PocketCastsSyncManager(
             positionsPushed = counts.positionsPushed,
             statesPulled = counts.statesPulled,
             statesPushed = counts.statesPushed,
-            failures = failures
+            failures = failures + counts.failures
         )
     }
 
@@ -184,13 +186,15 @@ class PocketCastsSyncManager(
         val positionsPulled: Int = 0,
         val positionsPushed: Int = 0,
         val statesPulled: Int = 0,
-        val statesPushed: Int = 0
+        val statesPushed: Int = 0,
+        val failures: Int = 0
     ) {
         operator fun plus(o: Counts) = Counts(
             positionsPulled + o.positionsPulled,
             positionsPushed + o.positionsPushed,
             statesPulled + o.statesPulled,
-            statesPushed + o.statesPushed
+            statesPushed + o.statesPushed,
+            failures + o.failures
         )
     }
 
@@ -233,8 +237,16 @@ class PocketCastsSyncManager(
         val episodesById = localEpisodes.associateBy { it.id }
         // Played/archived first: a pending "unplayed" is sent and reflected in [progress], so the
         // position pass below doesn't pull back the old finished state.
-        val stateCounts = syncEpisodeStates(token, podcastUuid, matches, progress) { episodeId, remote ->
-            durationMs(episodesById[episodeId]?.duration, remote)
+        // A failure here is counted but doesn't stop the position pass for this podcast.
+        val stateCounts = try {
+            syncEpisodeStates(token, podcastUuid, matches, progress) { episodeId, remote ->
+                durationMs(episodesById[episodeId]?.duration, remote)
+            }
+        } catch (e: PocketCastsApi.AuthException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not sync played/archived state for $localPodcastId", e)
+            Counts(failures = 1)
         }
         val localPositions = playbackPositionDao.getPlaybackPositions(matches.keys.toList()).associateBy { it.episodeId }
         val acks = account.episodeAcks()
@@ -323,15 +335,20 @@ class PocketCastsSyncManager(
 
             if (local?.playedModified != null) {
                 val durationMs = durationOf(episodeId, remote)
-                sendPlayed(token, episodeId, remoteUuid, podcastUuid, local.played, durationMs)
-                clearPlayedModified(episodeId, local.playedModified)
-                progress[remoteUuid] = PocketCastsApi.RemoteProgress(
-                    uuid = remoteUuid,
-                    playingStatus = if (local.played) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_UNPLAYED,
-                    playedUpToSeconds = if (local.played) durationMs / 1000 else 0L,
-                    durationSeconds = durationMs / 1000,
-                    isArchived = remote?.isArchived ?: local.archived
-                )
+                sendPlayed(token, episodeId, remoteUuid, podcastUuid, local.played, local.playedModified, durationMs)
+                if (episodeStateDao.clearPlayedModified(episodeId, local.playedModified) > 0) {
+                    progress[remoteUuid] = PocketCastsApi.RemoteProgress(
+                        uuid = remoteUuid,
+                        playingStatus = if (local.played) PocketCastsApi.STATUS_COMPLETE else PocketCastsApi.STATUS_UNPLAYED,
+                        playedUpToSeconds = if (local.played) durationMs / 1000 else 0L,
+                        durationSeconds = durationMs / 1000,
+                        isArchived = remote?.isArchived ?: local.archived
+                    )
+                } else {
+                    // Changed again in CalmCast while this was being sent: leave the position
+                    // alone this time; the newer change is sent next.
+                    progress.remove(remoteUuid)
+                }
                 pushed++
             } else if (remote != null) {
                 played = remote.playingStatus == PocketCastsApi.STATUS_COMPLETE
@@ -374,32 +391,37 @@ class PocketCastsSyncManager(
         if (!account.isSignedIn) return
         val mapping = account.episodeMap()[episodeId] ?: return
         val (episodeUuid, podcastUuid) = mapping.split("|").takeIf { it.size == 2 } ?: return
+        // Shares the full sync's lock, so a sync can't apply a Pocket Casts state it read
+        // before this change was sent.
         withContext(Dispatchers.IO) {
-            try {
-                withAuth { token ->
-                    val state = episodeStateDao.get(episodeId) ?: return@withAuth
-                    state.playedModified?.let { modified ->
-                        sendPlayed(token, episodeId, episodeUuid, podcastUuid, state.played, durationMs)
-                        clearPlayedModified(episodeId, modified)
+            syncMutex.withLock {
+                try {
+                    withAuth { token ->
+                        val state = episodeStateDao.get(episodeId) ?: return@withAuth
+                        state.playedModified?.let { modified ->
+                            sendPlayed(token, episodeId, episodeUuid, podcastUuid, state.played, modified, durationMs)
+                            episodeStateDao.clearPlayedModified(episodeId, modified)
+                        }
+                        state.archivedModified?.let { modified ->
+                            api.updateArchived(
+                                token,
+                                account.deviceId,
+                                listOf(PocketCastsApi.ArchiveChange(episodeUuid, podcastUuid, state.archived, modified))
+                            )
+                            clearArchivedModified(episodeId, modified)
+                        }
                     }
-                    state.archivedModified?.let { modified ->
-                        api.updateArchived(
-                            token,
-                            account.deviceId,
-                            listOf(PocketCastsApi.ArchiveChange(episodeUuid, podcastUuid, state.archived, modified))
-                        )
-                        clearArchivedModified(episodeId, modified)
-                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not send played/archived state for $episodeId", e)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not send played/archived state for $episodeId", e)
             }
         }
     }
 
     /**
-     * Sends a played/unplayed change. The saved position is acknowledged with it, so the
-     * position pass doesn't then send an older partial position that would undo it.
+     * Sends a played/unplayed change. The position it supersedes is acknowledged with it, so the
+     * position pass doesn't then send an older partial position that would undo it. A position
+     * saved after the change (newer listening) is left unacknowledged and still gets sent.
      */
     private suspend fun sendPlayed(
         token: String,
@@ -407,9 +429,14 @@ class PocketCastsSyncManager(
         episodeUuid: String,
         podcastUuid: String,
         played: Boolean,
+        modifiedAt: Long,
         durationMs: Long
     ) {
-        val savedLastPlayed = playbackPositionDao.getPlaybackPosition(episodeId)?.lastPlayed
+        val saved = playbackPositionDao.getPlaybackPosition(episodeId)
+        val savedLastPlayed = saved?.lastPlayed?.takeIf {
+            // Unplayed saves position 0 just after stamping the change, so match on the reset itself.
+            if (played) it <= modifiedAt else saved.position == 0L
+        }
         val durationSeconds = (durationMs / 1000).coerceAtLeast(0)
         api.updateEpisode(
             token = token,
@@ -421,9 +448,6 @@ class PocketCastsSyncManager(
         )
         if (savedLastPlayed != null) account.putEpisodeAcks(mapOf(episodeId to savedLastPlayed))
     }
-
-    private suspend fun clearPlayedModified(episodeId: String, sent: Long) =
-        episodeStateDao.clearPlayedModified(episodeId, sent)
 
     private suspend fun clearArchivedModified(episodeId: String, sent: Long) =
         episodeStateDao.clearArchivedModified(episodeId, sent)

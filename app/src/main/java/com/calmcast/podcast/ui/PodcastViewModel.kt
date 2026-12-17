@@ -1236,7 +1236,7 @@ class PodcastViewModel(
     }
 
     fun signOutOfPocketCasts() {
-        pocketCasts.signOut()
+        viewModelScope.launch { pocketCasts.signOut() }
         _pocketCastsEmail.value = null
         _pocketCastsLastSyncAt.longValue = 0L
         _pocketCastsStatus.value = null
@@ -1282,10 +1282,13 @@ class PodcastViewModel(
      * over from the beginning.
      */
     fun setEpisodePlayed(episode: Episode, played: Boolean) {
+        // Read before suspending: when playback has just ended the player moves on right after.
+        val durationMs = episodeDurationMs(episode)
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             episodeStateDao.insertIfMissing(EpisodeState(episode.id))
-            episodeStateDao.setPlayedLocally(episode.id, played, now)
+            // Unplayed: reset the position before flagging, so an interruption can't leave an
+            // unplayed episode that still resumes part-way.
             if (!played) {
                 // If it's loaded in the player, move the player back too, or the next position
                 // save would put the old position back.
@@ -1297,16 +1300,18 @@ class PodcastViewModel(
                 _playbackPositions.value = _playbackPositions.value + (episode.id to PlaybackPosition(episode.id, 0L, now))
                 if (_currentEpisode.value?.id == episode.id) persistSnapshot()
             }
-            pocketCasts.pushEpisodeState(episode.id, episodeDurationMs(episode))
+            episodeStateDao.setPlayedLocally(episode.id, played, now)
+            pocketCasts.pushEpisodeState(episode.id, durationMs)
         }
     }
 
     /** Archives or unarchives an episode, here and in Pocket Casts. */
     fun setEpisodeArchived(episode: Episode, archived: Boolean) {
+        val durationMs = episodeDurationMs(episode)
         viewModelScope.launch {
             episodeStateDao.insertIfMissing(EpisodeState(episode.id))
             episodeStateDao.setArchivedLocally(episode.id, archived, System.currentTimeMillis())
-            pocketCasts.pushEpisodeState(episode.id, episodeDurationMs(episode))
+            pocketCasts.pushEpisodeState(episode.id, durationMs)
         }
     }
 
